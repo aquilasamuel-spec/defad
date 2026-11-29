@@ -1074,6 +1074,66 @@ def admin_recepcao():
     return render_template('recepcao.html', casais=casais, status_pagamento=status_pagamento, **resumo_checkin())
 
 
+@bp.route('/admin/backup')
+def admin_backup():
+    """Baixa um .zip com o banco completo (SQLite) e planilhas CSV de todas as tabelas."""
+    if not session.get('admin_logged_in'):
+        return redirect(url_for('main.admin_login'))
+
+    import csv, io, sqlite3, tempfile, zipfile
+    from flask import send_file
+
+    agora = datetime.now()
+    caminho_db = db.engine.url.database
+    if caminho_db and not os.path.isabs(caminho_db):
+        caminho_db = os.path.join(current_app.instance_path, caminho_db)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        # 1) Cópia consistente do banco (API de backup do SQLite, segura com o sistema rodando)
+        with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            origem = sqlite3.connect(caminho_db)
+            destino = sqlite3.connect(tmp_path)
+            with destino:
+                origem.backup(destino)
+            destino.close()
+            origem.close()
+            z.write(tmp_path, 'database.db')
+        finally:
+            os.remove(tmp_path)
+
+        # 2) Uma planilha CSV por tabela (abre no Excel: separador ";" e acentos corretos)
+        con = sqlite3.connect(caminho_db)
+        tabelas = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        resumo = []
+        for t in tabelas:
+            cur = con.execute(f'SELECT * FROM "{t}"')
+            cols = [c[0] for c in cur.description]
+            linhas = cur.fetchall()
+            out = io.StringIO()
+            w = csv.writer(out, delimiter=';')
+            w.writerow(cols)
+            w.writerows(linhas)
+            z.writestr(f'{t}.csv', '﻿' + out.getvalue())
+            resumo.append(f'- {t}.csv: {len(linhas)} registro(s)')
+        con.close()
+
+        z.writestr('LEIA-ME.txt',
+                   f"Backup do sistema DEFAD - Jantar de Casais\n"
+                   f"Gerado em {agora.strftime('%d/%m/%Y às %H:%M')}\n\n"
+                   "- database.db: banco completo (SQLite). Abre com o 'DB Browser for SQLite' e permite\n"
+                   "  restaurar o sistema (copiar para /data/database.db no servidor).\n"
+                   + '\n'.join(resumo) + "\n\n"
+                   "Os arquivos .csv abrem no Excel/Google Planilhas (separador ponto e vírgula).\n"
+                   "Contém dados pessoais (nomes, telefones, CPF): guarde em local seguro.\n")
+
+    buf.seek(0)
+    return send_file(buf, mimetype='application/zip', as_attachment=True,
+                     download_name=f"backup_defad_{agora.strftime('%Y-%m-%d_%H%M')}.zip")
+
+
 @bp.route('/admin/exportar_pdf')
 def exportar_pdf():
     if not session.get('admin_logged_in'):
